@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Yassin Downloader Integration",
+  "version": "2.3.0",
+  "description": "إجبار وتوجيه التحميلات تلقائياً إلى Yassin Downloader — مفتوح المصدر ومجاني تماماً | تطوير: LOAI MOHAMED ALAMIN YASSIN",
+  "author": "LOAI MOHAMED ALAMIN YASSIN",
+  "permissions": [
+    "downloads",
+    "cookies",
+    "contextMenus",
+    "storage",
+    "notifications"
+  ],
+  "host_permissions": [
+    "<all_urls>",
+    "http://127.0.0.1:47891/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Yassin Downloader — LOAI MOHAMED ALAMIN YASSIN",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  }
+}

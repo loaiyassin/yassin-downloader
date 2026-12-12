@@ -1,0 +1,29 @@
+# Build & packaging outputs (upload .exe binaries to GitHub Releases instead)
+build/
+dist/
+*.exe
+*.spec
+*.msi
+*.zip
+
+# Python bytecode & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+
+# Local / temporary / legacy files
+stream_downloader.py
+*.chunk
+*.tmp
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# IDE / editor folders
+.vscode/
+.idea/
