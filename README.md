@@ -53,7 +53,7 @@ Developed by **LOAI MOHAMED ALAMIN YASSIN** • **100% Free & Open Source Foreve
 ### Option 2: Run from Source / التشغيل من الكود المصدري
 Requires **Python 3.10+** (zero `pip` dependencies needed to run!):
 ```powershell
-git clone https://github.com/YOUR_USERNAME/yassin-downloader.git
+git clone https://github.com/loaiyassin/yassin-downloader.git
 cd yassin-downloader
 python yassin_downloader.py
 ```
