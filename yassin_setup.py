@@ -21,7 +21,7 @@ except ImportError:
     winreg = None  # type: ignore
 
 APP_NAME = "Yassin Downloader"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 APP_AUTHOR = "LOAI MOHAMED ALAMIN YASSIN"
 EXE_INSTALL_NAME = "Yassin Downloader.exe"
 

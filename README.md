@@ -5,7 +5,7 @@
 **High-Speed, Open-Source, Multi-Part Download Manager for Windows**  
 **مدير تحميلات مجاني ومفتوح المصدر وعالي السرعة لنظام Windows**
 
-[![Version](https://img.shields.io/badge/version-2.3.0-38BDF8?style=for-the-badge)](../../releases)
+[![Version](https://img.shields.io/badge/version-2.3.1-38BDF8?style=for-the-badge)](../../releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22C55E?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?style=for-the-badge&logo=windows)](../../releases)
 [![Python](https://img.shields.io/badge/Python-3.10%2B%20(Zero%20Deps)-3776AB?style=for-the-badge&logo=python&logoColor=white)](yassin_downloader.py)
@@ -33,6 +33,7 @@ Developed by **LOAI MOHAMED ALAMIN YASSIN** • **100% Free & Open Source Foreve
 | ⚡ **Dynamic Multi-Part Engine** | Parallel HTTP Range chunking (up to 16 connections) with predictive **Work Stealing**, `256 KiB` zero-copy `readinto()`, `1 MiB` TCP `SO_RCVBUF`, and `1 MiB` disk write buffers. |
 | 🎚️ **Live Per-File Speed Limiter** | Adjust the download speed cap (`KB/s`) for each file independently **while downloading** without disconnecting (`0` = unlimited). |
 | 🛡️ **Crash-Safe Merging & Range Guard** | Atomic state snapshots (`state.json`), overlap trimming, `8 MiB` in-place merge, and automatic protection against servers that ignore `Range` headers (`CmpWSF`). |
+| 🔄 **Auto-Refresh Expiring CDN Links** | Automatically re-resolves expired signed CDN URLs (Hugging Face / AWS S3 / CloudFront `HTTP 403`) mid-download, isolates cross-origin cookies, backs off on `429/503`, and includes a manual **🔗 Update URL** button to resume without losing progress. |
 | 🧩 **Browser Extension (Chrome / Edge / Brave / Opera)** | Manifest V3 extension that auto-intercepts browser downloads via a loopback-only bridge (`127.0.0.1:47891`), forwarding `Cookie`, `Referer`, and `User-Agent` for authenticated files. |
 | 📦 **Standalone Windows Setup (No Store Needed)** | `Yassin Downloader Setup.exe` installs the app + extension to `%LOCALAPPDATA%\YassinDownloader`, creates Desktop & Start Menu shortcuts, registers Apps & Features + Uninstaller, enables Windows Autostart, and opens your browser's Extensions page with the path auto-copied. |
 | 🌐 **Instant Bilingual UI (AR / EN)** | One-click **`🌐 English` / `🌐 العربية`** switcher in the desktop app, setup installer, and browser extension popup with automatic preference saving. |
@@ -76,11 +77,11 @@ pip install pyinstaller
 python scripts/build_windows.py
 ```
 Outputs are generated in `dist/`:
-- `Yassin Downloader v2.3.0.exe` (Portable with bundled extension)
+- `Yassin Downloader v2.3.1.exe` (Portable with bundled extension)
 - `Yassin Downloader Setup.exe` (Full Windows Installer)
-- `Yassin-Downloader-Extension-v2.3.0.zip`
+- `Yassin-Downloader-Extension-v2.3.1.zip`
 
-> **Automated Releases:** Pushing a version tag (e.g. `git tag v2.3.0 && git push origin v2.3.0`) triggers [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml) on `windows-latest` to test, build, hash (`SHA256SUMS.txt`), and publish a GitHub Release automatically.
+> **Automated Releases:** Pushing a version tag (e.g. `git tag v2.3.1 && git push origin v2.3.1`) triggers [`.github/workflows/build-release.yml`](.github/workflows/build-release.yml) on `windows-latest` to test, build, hash (`SHA256SUMS.txt`), and publish a GitHub Release automatically.
 
 ---
 

@@ -50,7 +50,7 @@ except ImportError:
 # APP METADATA (Open Source — Free Forever)
 # =============================================================================
 APP_NAME = "Yassin Downloader"
-APP_VERSION = "2.3.0"
+APP_VERSION = "2.3.1"
 APP_AUTHOR = "LOAI MOHAMED ALAMIN YASSIN"
 APP_LICENSE = "MIT License (Open Source & 100% Free)"
 BRIDGE_HOST = "127.0.0.1"
@@ -62,9 +62,9 @@ BRIDGE_PORT = 47891
 TRANSLATIONS: dict[str, dict[str, str]] = {
     "ar": {
         "lang_toggle_btn": "🌐 English",
-        "badge_oss": "مفتوح المصدر • مجاني تماماً (MIT)",
-        "bridge_connected": "جسر المتصفح: متصل (:{port})",
-        "bridge_unavailable": "جسر المتصفح: غير متاح",
+        "badge_oss": "MIT • مجاني",
+        "bridge_connected": "جسر :{port} ✓",
+        "bridge_unavailable": "جسر: متوقف",
         "btn_about": "حول",
         "btn_extension": "🧩 إضافة المتصفح",
         "ext_dialog_title": "تثبيت إضافة المتصفح — {app}",
@@ -108,6 +108,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_resume": "استئناف",
         "btn_done": "مكتمل",
         "btn_remove": "حذف",
+        "btn_refresh_url": "🔗 تحديث الرابط",
+        "refresh_dlg_title": "تحديث رابط التحميل — {app}",
+        "refresh_dlg_header": "🔗 تحديث رابط التحميل (استكمال بدون فقدان ما تم تحميله)",
+        "refresh_dlg_desc": "إذا انتهت صلاحية رابط التحميل (مثل روابط Hugging Face / AWS المؤقتة)، الصق الرابط الجديد هنا لاستكمال الملف «{name}» من آخر نقطة:",
+        "refresh_dlg_apply": "✓ تحديث واستئناف التحميل",
+        "refresh_dlg_cancel": "إلغاء",
         "st_queued": "في الطابور",
         "st_probing": "اتصال أولي...",
         "st_downloading": "جارٍ التحميل",
@@ -142,9 +148,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
     },
     "en": {
         "lang_toggle_btn": "🌐 العربية",
-        "badge_oss": "Open Source • 100% Free (MIT)",
-        "bridge_connected": "Browser Bridge: Online (:{port})",
-        "bridge_unavailable": "Browser Bridge: Offline",
+        "badge_oss": "MIT • Free",
+        "bridge_connected": "Bridge :{port} ✓",
+        "bridge_unavailable": "Bridge: OFF",
         "btn_about": "About",
         "btn_extension": "🧩 Extension",
         "ext_dialog_title": "Browser Extension Setup — {app}",
@@ -188,6 +194,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "btn_resume": "Resume",
         "btn_done": "Done",
         "btn_remove": "Remove",
+        "btn_refresh_url": "🔗 Update URL",
+        "refresh_dlg_title": "Refresh Download URL — {app}",
+        "refresh_dlg_header": "🔗 Refresh Download Address (Resume Without Losing Progress)",
+        "refresh_dlg_desc": "If a temporary CDN link expired (e.g. Hugging Face / AWS S3 HTTP 403), paste a fresh download URL below to resume «{name}» right where it stopped:",
+        "refresh_dlg_apply": "✓ Update & Resume",
+        "refresh_dlg_cancel": "Cancel",
         "st_queued": "Queued",
         "st_probing": "Connecting...",
         "st_downloading": "Downloading",
@@ -602,25 +614,56 @@ class InputManager:
             return FastHTTPConnection(host, port, timeout=timeout)
         raise ValueError(f"بروتوكول غير مدعوم: {parsed.scheme}")
 
+    @staticmethod
+    def _same_origin_for_cookies(original_url: str, target_url: str) -> bool:
+        p1 = urlparse(original_url)
+        p2 = urlparse(target_url)
+        h1 = (p1.hostname or "").lower()
+        h2 = (p2.hostname or "").lower()
+        if not h1 or not h2:
+            return False
+        if h1 in ("127.0.0.1", "localhost", "::1") or h2 in ("127.0.0.1", "localhost", "::1"):
+            return p1.netloc.lower() == p2.netloc.lower()
+        return h1 == h2 or h2.endswith("." + h1)
+
     @classmethod
-    def open_initial_stream(
+    def build_request_headers(
         cls,
-        url: str,
-        extra_headers: dict[str, str] | None = None,
-        suggested_filename: str | None = None,
-        max_redirects: int = 8,
-    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, str, int, bool, str]:
-        current_url = url.strip()
-        base_headers = {
+        extra_headers: dict[str, str] | None,
+        original_url: str,
+        target_url: str,
+        connection: str = "close",
+        strip_auth: bool = False,
+    ) -> dict[str, str]:
+        headers = {
             "User-Agent": USER_AGENT,
             "Accept": "*/*",
             "Accept-Encoding": "identity",
-            "Connection": "keep-alive",
+            "Connection": connection,
         }
+        same_origin = cls._same_origin_for_cookies(original_url, target_url)
         if extra_headers:
             for k, v in extra_headers.items():
-                if v:
-                    base_headers[k] = v
+                if not v:
+                    continue
+                kl = k.lower()
+                if kl in ("cookie", "authorization") and (not same_origin or strip_auth):
+                    continue
+                if kl == "referer" and strip_auth:
+                    continue
+                headers[k] = v
+        return headers
+
+    @classmethod
+    def resolve_fresh_url(
+        cls,
+        url: str,
+        extra_headers: dict[str, str] | None = None,
+        max_redirects: int = 10,
+    ) -> str:
+        """Re-follow redirects from the permanent origin URL to obtain a fresh signed CDN URL."""
+        original_url = url.strip()
+        current_url = original_url
 
         for _ in range(max_redirects):
             parsed = urlparse(current_url)
@@ -628,7 +671,56 @@ class InputManager:
             if parsed.query:
                 path += "?" + parsed.query
 
-            req_headers = dict(base_headers)
+            req_headers = cls.build_request_headers(
+                extra_headers, original_url, current_url, connection="close"
+            )
+            req_headers["Range"] = "bytes=0-0"
+
+            conn = cls.open_http_connection(parsed)
+            resp: http.client.HTTPResponse | None = None
+            try:
+                conn.request("GET", path, headers=req_headers)
+                resp = conn.getresponse()
+                status = resp.status
+                resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+                if status in (301, 302, 303, 307, 308) and "location" in resp_headers:
+                    current_url = urljoin(current_url, resp_headers["location"])
+                    continue
+                if status in (200, 206):
+                    return current_url
+                raise RuntimeError(f"تعذر تجديد الرابط: HTTP {status}")
+            finally:
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        raise RuntimeError("تم تجاوز الحد الأقصى لإعادة التوجيه أثناء تجديد الرابط.")
+
+    @classmethod
+    def open_initial_stream(
+        cls,
+        url: str,
+        extra_headers: dict[str, str] | None = None,
+        suggested_filename: str | None = None,
+        max_redirects: int = 10,
+    ) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse, str, int, bool, str]:
+        original_url = url.strip()
+        current_url = original_url
+
+        for _ in range(max_redirects):
+            parsed = urlparse(current_url)
+            path = parsed.path or "/"
+            if parsed.query:
+                path += "?" + parsed.query
+
+            req_headers = cls.build_request_headers(
+                extra_headers, original_url, current_url, connection="keep-alive"
+            )
             req_headers["Range"] = "bytes=0-"
 
             conn = cls.open_http_connection(parsed)
@@ -867,6 +959,8 @@ class DownloadTask:
 
         self._lock = threading.RLock()
         self._state_io_lock = threading.Lock()
+        self._url_refresh_lock = threading.Lock()
+        self._last_url_refresh_ts: float = 0.0
         self._stop_event = threading.Event()
         self._cancel_requested = False
 
@@ -895,6 +989,57 @@ class DownloadTask:
             if self.status in ("Downloading", "Probing", "Queued"):
                 self.status = "Paused"
                 self._stop_event.set()
+
+    def update_url(
+        self,
+        new_url: str,
+        extra_headers: dict[str, str] | None = None,
+        auto_resume: bool = True,
+    ) -> None:
+        """Replace an expired download URL while keeping all already-downloaded chunks intact."""
+        clean = new_url.strip()
+        if not clean.startswith(("http://", "https://")):
+            return
+        was_running = self.status in ("Downloading", "Probing")
+        if was_running:
+            self.pause()
+        coord = self._coordinator_thread
+        if coord and coord.is_alive() and coord is not threading.current_thread():
+            coord.join(timeout=4.0)
+        with self._lock:
+            self.url = clean
+            self.final_url = clean
+            if extra_headers is not None:
+                self.extra_headers = dict(extra_headers)
+            self.error_msg = ""
+            if self.status == "Error":
+                self.status = "Paused"
+        self._persist_state(do_fsync=False)
+        if auto_resume and self.status != "Completed":
+            self.start()
+
+    def _refresh_final_url(self, failed_url: str) -> bool:
+        """Thread-safe refresh of an expired presigned CDN URL from self.url."""
+        with self._url_refresh_lock:
+            with self._lock:
+                if self.final_url != failed_url:
+                    return True  # Another worker already refreshed the CDN URL
+                origin_url = self.url
+                headers_copy = dict(self.extra_headers)
+            if time.monotonic() - self._last_url_refresh_ts < 1.5:
+                with self._lock:
+                    return self.final_url != failed_url
+            try:
+                fresh = InputManager.resolve_fresh_url(origin_url, extra_headers=headers_copy)
+            except Exception:
+                return False
+            self._last_url_refresh_ts = time.monotonic()
+            with self._lock:
+                changed = (fresh != failed_url)
+                self.final_url = fresh
+            if changed:
+                self._persist_state(do_fsync=False)
+            return changed
 
     def cancel(self) -> None:
         with self._lock:
@@ -981,6 +1126,14 @@ class DownloadTask:
                     self.filename = filename
                     self.output_path = InputManager.unique_output_path(self.save_dir, self.filename)
                     self.status = "Downloading"
+            else:
+                # Resuming an existing task: refresh signed CDN redirect if origin differs or URL was updated
+                try:
+                    fresh = InputManager.resolve_fresh_url(self.url, extra_headers=self.extra_headers)
+                    with self._lock:
+                        self.final_url = fresh
+                except Exception:
+                    pass
 
             with self._lock:
                 if not self.chunks:
@@ -1193,18 +1346,22 @@ class DownloadTask:
                 self._persist_state(do_fsync=False)
 
     def _download_single_chunk(self, chunk: ChunkNode, read_view: memoryview, preopened=None) -> bool:
-        retries = 3
+        retries = 5
+        strip_auth_headers = False
         for attempt in range(retries):
             if self._stop_event.is_set():
                 return False
             conn: http.client.HTTPConnection | None = None
             resp: http.client.HTTPResponse | None = None
+            retry_wait: float | None = None
             try:
                 if preopened is not None and attempt == 0:
                     conn, resp = preopened
                     req_start = 0
                 else:
-                    parsed = urlparse(self.final_url)
+                    with self._lock:
+                        cur_final_url = self.final_url
+                    parsed = urlparse(cur_final_url)
                     path = parsed.path or "/"
                     if parsed.query:
                         path += "?" + parsed.query
@@ -1214,21 +1371,47 @@ class DownloadTask:
                     if self.total_size > 0 and end_pos >= 0 and req_start > end_pos:
                         return True
 
-                    headers = {
-                        "User-Agent": USER_AGENT,
-                        "Accept": "*/*",
-                        "Accept-Encoding": "identity",
-                        "Connection": "close",
-                    }
-                    for k, v in self.extra_headers.items():
-                        if v:
-                            headers[k] = v
+                    headers = InputManager.build_request_headers(
+                        self.extra_headers,
+                        self.url,
+                        cur_final_url,
+                        connection="close",
+                        strip_auth=strip_auth_headers,
+                    )
                     if self.accepts_ranges and not self.range_fallback_triggered:
                         headers["Range"] = f"bytes={req_start}-"
 
                     conn = InputManager.open_http_connection(parsed)
                     conn.request("GET", path, headers=headers)
                     resp = conn.getresponse()
+
+                    if resp.status in (301, 302, 303, 307, 308):
+                        loc = resp.getheader("Location")
+                        if loc:
+                            with self._lock:
+                                self.final_url = urljoin(cur_final_url, loc)
+                            retry_wait = 0.1
+                            raise RuntimeError(f"إعادة توجيه مؤقتة للجزء {chunk.id}")
+
+                    if resp.status in (401, 403, 410):
+                        # Automatically re-resolve expired signed CDN URL (e.g., Hugging Face / AWS S3)
+                        refreshed = self._refresh_final_url(cur_final_url)
+                        if refreshed:
+                            retry_wait = 0.25
+                            raise RuntimeError(f"تم تجديد رابط CDN بعد HTTP {resp.status}")
+                        if not strip_auth_headers:
+                            strip_auth_headers = True
+                            retry_wait = 0.4
+                            raise RuntimeError(f"إعادة المحاولة بدون ترويسات الجلسة بعد HTTP {resp.status}")
+                        raise RuntimeError(f"فشل تحميل الجزء {chunk.id} برمز HTTP {resp.status}")
+
+                    if resp.status in (429, 500, 502, 503, 504):
+                        ra = resp.getheader("Retry-After")
+                        if ra and ra.strip().isdigit():
+                            retry_wait = max(1.0, min(15.0, float(ra.strip())))
+                        else:
+                            retry_wait = min(10.0, 1.5 * (attempt + 1))
+                        raise RuntimeError(f"ضغط مؤقت على الخادم في الجزء {chunk.id} (HTTP {resp.status})")
 
                     if resp.status not in (200, 206):
                         raise RuntimeError(f"فشل تحميل الجزء {chunk.id} برمز HTTP {resp.status}")
@@ -1327,7 +1510,8 @@ class DownloadTask:
                         self.status = "Error"
                         self._stop_event.set()
                     return False
-                self._stop_event.wait(0.8 * (attempt + 1))
+                wait_sec = retry_wait if retry_wait is not None else (0.8 * (attempt + 1))
+                self._stop_event.wait(wait_sec)
             finally:
                 if resp is not None:
                     try:
@@ -1578,11 +1762,13 @@ class TaskCard(tk.Frame):
         parent,
         task: DownloadTask,
         on_remove: Callable[[int], None],
+        on_refresh_url: Callable[[DownloadTask], None],
         get_lang: Callable[[], str],
     ) -> None:
         super().__init__(parent, bg=BG_CARD, highlightbackground=BORDER, highlightthickness=1, padx=14, pady=10)
         self.task = task
         self.on_remove = on_remove
+        self.on_refresh_url = on_refresh_url
         self.get_lang = get_lang
         lang = self.get_lang()
 
@@ -1602,10 +1788,11 @@ class TaskCard(tk.Frame):
         self.lbl_status.pack(side="right")
 
         short_url = task.url if len(task.url) <= 88 else task.url[:85] + "..."
-        tk.Label(
+        self.lbl_url_text = tk.Label(
             self, text=short_url, bg=BG_CARD, fg=TEXT_MUTED,
             font=("Segoe UI", 8), anchor="w"
-        ).pack(fill="x", pady=(2, 6))
+        )
+        self.lbl_url_text.pack(fill="x", pady=(2, 6))
 
         self.seg_canvas = tk.Canvas(self, height=14, bg=BG_INPUT, highlightthickness=1, highlightbackground=BORDER)
         self.seg_canvas.pack(fill="x", pady=(0, 6))
@@ -1646,6 +1833,13 @@ class TaskCard(tk.Frame):
         btns = tk.Frame(bot, bg=BG_CARD)
         btns.pack(side="right")
 
+        self.btn_refresh_url = tk.Button(
+            btns, text=tr(lang, "btn_refresh_url"), command=lambda: self.on_refresh_url(self.task),
+            bg=BG_INPUT, fg=ACCENT, relief="flat", font=("Segoe UI", 8, "bold"),
+            padx=8, pady=2, cursor="hand2"
+        )
+        self.btn_refresh_url.pack(side="left", padx=3)
+
         self.btn_toggle = tk.Button(
             btns, text=tr(lang, "btn_pause"), command=self._toggle_pause,
             bg=BG_INPUT, fg=AMBER, relief="flat", font=("Segoe UI", 8, "bold"),
@@ -1664,8 +1858,13 @@ class TaskCard(tk.Frame):
         lang = self.get_lang()
         self.lbl_limit.config(text=tr(lang, "card_speed_limit"))
         self.btn_apply.config(text=tr(lang, "btn_apply"))
+        self.btn_refresh_url.config(text=tr(lang, "btn_refresh_url"))
         self.btn_remove.config(text=tr(lang, "btn_remove"))
         self.refresh(self.task.snapshot())
+
+    def sync_url_label(self) -> None:
+        short_url = self.task.url if len(self.task.url) <= 88 else self.task.url[:85] + "..."
+        self.lbl_url_text.config(text=short_url)
 
     def _apply_speed_limit(self) -> None:
         raw = self.limit_var.get().strip()
@@ -1769,15 +1968,15 @@ class FramelessDownloaderApp(tk.Tk):
     def __init__(self, initial_payload: dict | None = None, initial_lang: str | None = None) -> None:
         super().__init__()
         self.title(f"{APP_NAME} — {APP_AUTHOR}")
-        self.geometry("1060x680")
-        self.minsize(880, 560)
+        self.geometry("1120x680")
+        self.minsize(980, 560)
         self.configure(bg=BG_ROOT)
 
         self.overrideredirect(True)
         self._drag_x = 0
         self._drag_y = 0
         self._is_maximized = False
-        self._normal_geom = "1060x680+120+70"
+        self._normal_geom = "1120x680+100+60"
         self.geometry(self._normal_geom)
 
         # Load persisted UI language ("ar" or "en")
@@ -1914,11 +2113,87 @@ class FramelessDownloaderApp(tk.Tk):
             pass
 
     def _mount_task_card(self, task: DownloadTask) -> None:
-        if self.lbl_empty.winfo_ismapped():
-            self.lbl_empty.pack_forget()
-        card = TaskCard(self.cards_frame, task, on_remove=self._remove_task, get_lang=self._get_lang)
+        self.lbl_empty.pack_forget()
+        card = TaskCard(
+            self.cards_frame,
+            task,
+            on_remove=self._remove_task,
+            on_refresh_url=self._open_refresh_url_dialog,
+            get_lang=self._get_lang,
+        )
         card.pack(fill="x", pady=5)
         self.cards[task.task_id] = card
+
+    def _open_refresh_url_dialog(self, task: DownloadTask) -> None:
+        lang = self.lang
+        dlg = tk.Toplevel(self)
+        dlg.title(tr(lang, "refresh_dlg_title", app=APP_NAME))
+        dlg.configure(bg=BG_ROOT)
+        dlg.resizable(False, False)
+        dlg.transient(self)
+        dlg.grab_set()
+
+        wrap = tk.Frame(dlg, bg=BG_PANEL, highlightbackground=BORDER, highlightthickness=1, padx=20, pady=16)
+        wrap.pack(fill="both", expand=True, padx=10, pady=10)
+
+        tk.Label(
+            wrap, text=tr(lang, "refresh_dlg_header"),
+            bg=BG_PANEL, fg=ACCENT, font=("Segoe UI", 10, "bold")
+        ).pack(anchor="w")
+
+        tk.Label(
+            wrap, text=tr(lang, "refresh_dlg_desc", name=task.filename),
+            bg=BG_PANEL, fg=TEXT_MUTED, font=("Segoe UI", 9),
+            wraplength=520, justify="right" if lang == "ar" else "left"
+        ).pack(anchor="w", pady=(6, 10))
+
+        initial_val = task.url
+        try:
+            clip = self.clipboard_get().strip()
+            if clip.startswith(("http://", "https://")) and clip != task.url:
+                initial_val = clip
+        except Exception:
+            pass
+
+        url_var = tk.StringVar(value=initial_val)
+        ent = tk.Entry(
+            wrap, textvariable=url_var, width=68, bg=BG_INPUT, fg=TEXT_MAIN,
+            insertbackground=ACCENT, relief="flat", highlightbackground=BORDER,
+            highlightthickness=1, font=("Consolas", 9)
+        )
+        ent.pack(fill="x", ipady=6, pady=(0, 12))
+        ent.focus_set()
+        ent.selection_range(0, tk.END)
+
+        def apply_new_url() -> None:
+            new_u = url_var.get().strip()
+            if not new_u.startswith(("http://", "https://")):
+                messagebox.showwarning(
+                    tr(lang, "invalid_url_title"),
+                    tr(lang, "invalid_url_msg"),
+                    parent=dlg,
+                )
+                return
+            dlg.destroy()
+            task.update_url(new_u, auto_resume=True)
+            card = self.cards.get(task.task_id)
+            if card:
+                card.sync_url_label()
+
+        ent.bind("<Return>", lambda _e: apply_new_url())
+
+        row = tk.Frame(wrap, bg=BG_PANEL)
+        row.pack(fill="x")
+        tk.Button(
+            row, text=tr(lang, "refresh_dlg_cancel"), command=dlg.destroy,
+            bg=BG_CARD, fg=TEXT_MAIN, relief="flat", font=("Segoe UI", 9),
+            padx=14, pady=5, cursor="hand2"
+        ).pack(side="left")
+        tk.Button(
+            row, text=tr(lang, "refresh_dlg_apply"), command=apply_new_url,
+            bg=GREEN, fg="#0B1120", relief="flat", font=("Segoe UI", 9, "bold"),
+            padx=14, pady=5, cursor="hand2"
+        ).pack(side="right")
 
     def _clipboard_watch_loop(self) -> None:
         if self.clipboard_watch_enabled:

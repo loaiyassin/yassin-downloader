@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Yassin Downloader Integration",
-  "version": "2.3.0",
+  "version": "2.3.1",
   "description": "إجبار وتوجيه التحميلات تلقائياً إلى Yassin Downloader — مفتوح المصدر ومجاني تماماً | تطوير: LOAI MOHAMED ALAMIN YASSIN",
   "author": "LOAI MOHAMED ALAMIN YASSIN",
   "permissions": [

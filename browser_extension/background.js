@@ -76,7 +76,11 @@ chrome.downloads.onCreated.addListener(async (item) => {
     const settings = await getSettings();
     if (!settings.enabled) return;
 
-    const targetUrl = item.finalUrl || item.url || "";
+    // Prefer the permanent original URL (item.url) over short-lived redirected CDN URLs (item.finalUrl)
+    // so Yassin Downloader can automatically refresh expiring AWS/HuggingFace signed links on HTTP 403.
+    const rawOrig = item.url || "";
+    const rawFinal = item.finalUrl || "";
+    const targetUrl = (rawOrig.startsWith("http://") || rawOrig.startsWith("https://")) ? rawOrig : rawFinal;
     if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
       return; // Ignore blob:, data:, file:, chrome-extension:
     }
