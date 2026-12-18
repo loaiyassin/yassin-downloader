@@ -50,7 +50,7 @@ except ImportError:
 # APP METADATA (Open Source — Free Forever)
 # =============================================================================
 APP_NAME = "Yassin Downloader"
-APP_VERSION = "2.3.1"
+APP_VERSION = "2.4.0"
 APP_AUTHOR = "LOAI MOHAMED ALAMIN YASSIN"
 APP_LICENSE = "MIT License (Open Source & 100% Free)"
 BRIDGE_HOST = "127.0.0.1"
@@ -403,19 +403,21 @@ def set_windows_autostart(enabled: bool, target_exe: str | None = None) -> bool:
         return False
 
 # =============================================================================
-# 1. HIGH-THROUGHPUT ENGINE CONSTANTS
+# 1. HIGH-THROUGHPUT TURBO ENGINE CONSTANTS (v2.4.0)
 # =============================================================================
-BASE_MIN_CHUNK = 65_536               # 64 KiB minimum split floor
-FAST_MIN_CHUNK = 262_144              # 256 KiB floor on high-speed links (> 512 KB/s)
-FAST_SPEED_THRESHOLD = 524_288        # 512 KB/s threshold
+BASE_MIN_CHUNK = 262_144              # 256 KiB minimum split floor
+FAST_MIN_CHUNK = 2 * 1024 * 1024      # 2 MiB floor on high-speed links (> 1 MiB/s)
+FAST_SPEED_THRESHOLD = 1024 * 1024    # 1 MiB/s threshold
 LOOKAHEAD_SEC = 1.0                   # Predictive lookahead for work stealing
 SPEED_GATE_RATIO = 0.85               # Do not split further if >= 85% of per-file speed limit
-RECV_BLOCK_SIZE = 262_144             # 256 KiB zero-copy socket readinto() buffer
-SOCKET_RCVBUF_SIZE = 1024 * 1024      # 1 MiB OS TCP receive window buffer
-FILE_WRITE_BUFFER = 1024 * 1024       # 1 MiB buffered disk I/O per chunk
-COPY_BUF_PRIMARY = 8 * 1024 * 1024    # 8 MiB merge buffer
+RECV_BLOCK_SIZE = 1024 * 1024         # 1 MiB zero-copy socket readinto() buffer
+HTTP_MAKEFILE_BUF = 512 * 1024        # 512 KiB HTTPResponse socket read buffer
+SOCKET_RCVBUF_SIZE = 4 * 1024 * 1024  # 4 MiB on non-Windows (Windows uses native TCP Auto-Tuning)
+FILE_WRITE_BUFFER = 2 * 1024 * 1024   # 2 MiB buffered disk I/O per worker
+COPY_BUF_PRIMARY = 8 * 1024 * 1024    # 8 MiB merge buffer (fallback mode)
 COPY_BUF_FALLBACK = 2 * 1024 * 1024   # 2 MiB fallback merge buffer
 CMP_PREFIX_BYTES = 512                # Signature length for Range-ignore (CmpWSF) guard
+DNS_CACHE_TTL = 300.0                 # 5-minute DNS cache to avoid per-chunk lookups
 DEFAULT_TIMEOUT = 20.0
 USER_AGENT = f"Mozilla/5.0 (Windows NT 10.0; Win64; x64) YassinDownloader/{APP_VERSION}"
 
@@ -443,8 +445,33 @@ def get_shared_ssl_context() -> ssl.SSLContext:
 
 
 # =============================================================================
-# 2. TUNED HTTP / HTTPS CONNECTION (1 MiB SO_RCVBUF + TCP_NODELAY + 256 KiB Buffer)
+# 2. TURBO HTTP / HTTPS CONNECTION (DNS Cache + Windows TCP Auto-Tuning + 512 KiB Buffer)
 # =============================================================================
+class DNSCache:
+    """Thread-safe TTL cache for DNS getaddrinfo lookups."""
+
+    _lock = threading.Lock()
+    _cache: dict[tuple[str, int], tuple[float, list]] = {}
+
+    @classmethod
+    def resolve(cls, host: str, port: int) -> list:
+        key = (host.lower(), int(port))
+        now = time.monotonic()
+        with cls._lock:
+            entry = cls._cache.get(key)
+            if entry and (now - entry[0]) < DNS_CACHE_TTL:
+                return entry[1]
+        infos = socket.getaddrinfo(host, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        with cls._lock:
+            cls._cache[key] = (now, infos)
+        return infos
+
+    @classmethod
+    def invalidate(cls, host: str, port: int) -> None:
+        with cls._lock:
+            cls._cache.pop((host.lower(), int(port)), None)
+
+
 class FastHTTPResponse(http.client.HTTPResponse):
     def __init__(self, sock, debuglevel=0, method=None, url=None):
         super().__init__(sock, debuglevel=debuglevel, method=method, url=url)
@@ -452,7 +479,7 @@ class FastHTTPResponse(http.client.HTTPResponse):
             self.fp.close()
         except Exception:
             pass
-        self.fp = sock.makefile("rb", buffering=RECV_BLOCK_SIZE)
+        self.fp = sock.makefile("rb", buffering=HTTP_MAKEFILE_BUF)
 
 
 def _tune_socket(sock: socket.socket) -> None:
@@ -461,27 +488,67 @@ def _tune_socket(sock: socket.socket) -> None:
     except OSError:
         pass
     try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SOCKET_RCVBUF_SIZE)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
     except OSError:
         pass
+    # On Windows 10/11, manually setting SO_RCVBUF disables native TCP Receive Window Auto-Tuning,
+    # which throttles high-BDP (high-latency) links. Let Windows Auto-Tuning scale up to 16 MiB!
+    if sys.platform != "win32":
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, SOCKET_RCVBUF_SIZE)
+        except OSError:
+            pass
+
+
+def _create_tuned_socket(host: str, port: int, timeout: float | None) -> socket.socket:
+    last_err: OSError | None = None
+    infos = DNSCache.resolve(host, port)
+    for af, socktype, proto, _canon, sa in infos:
+        s: socket.socket | None = None
+        try:
+            s = socket.socket(af, socktype, proto)
+            if timeout is not None:
+                s.settimeout(timeout)
+            _tune_socket(s)
+            s.connect(sa)
+            return s
+        except OSError as exc:
+            last_err = exc
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+    DNSCache.invalidate(host, port)
+    if last_err is not None:
+        raise last_err
+    raise OSError(f"Unable to connect to {host}:{port}")
 
 
 class FastHTTPConnection(http.client.HTTPConnection):
     response_class = FastHTTPResponse
 
     def connect(self) -> None:
-        super().connect()
-        if self.sock:
-            _tune_socket(self.sock)
+        try:
+            self.sock = _create_tuned_socket(self.host, self.port, self.timeout)
+        except OSError:
+            super().connect()
+            if self.sock:
+                _tune_socket(self.sock)
 
 
 class FastHTTPSConnection(http.client.HTTPSConnection):
     response_class = FastHTTPResponse
 
     def connect(self) -> None:
-        super().connect()
-        if self.sock:
-            _tune_socket(self.sock)
+        try:
+            raw_sock = _create_tuned_socket(self.host, self.port, self.timeout)
+            server_hostname = self._tunnel_host if getattr(self, "_tunnel_host", None) else self.host
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=server_hostname)
+        except OSError:
+            super().connect()
+            if self.sock:
+                _tune_socket(self.sock)
 
 
 # =============================================================================
@@ -947,6 +1014,8 @@ class DownloadTask:
         fallback_name = suggested_filename or os.path.basename(urlparse(self.url).path) or f"task_{task_id}"
         self.filename = InputManager.sanitize_filename(fallback_name)
         self.output_path = ""
+        self.part_file_path = ""
+        self.direct_offset_mode = False
         self.work_dir = os.path.join(self.save_dir, f".yassin_tmp_{task_id}_{int(time.time())}")
         self.state_path = os.path.join(self.work_dir, "state.json")
 
@@ -1051,6 +1120,11 @@ class DownloadTask:
     def _cleanup_after_cancel(self) -> None:
         if self._coordinator_thread and self._coordinator_thread.is_alive():
             self._coordinator_thread.join(timeout=3.0)
+        if self.part_file_path and os.path.exists(self.part_file_path):
+            try:
+                os.remove(self.part_file_path)
+            except OSError:
+                pass
         shutil.rmtree(self.work_dir, ignore_errors=True)
 
     def snapshot(self) -> dict:
@@ -1138,6 +1212,14 @@ class DownloadTask:
             with self._lock:
                 if not self.chunks:
                     if self.accepts_ranges and self.total_size > (2 * BASE_MIN_CHUNK):
+                        # Zero-Merge Direct Offset Mode: all workers write directly to their exact byte
+                        # offset inside one staging file on the target volume -> instant 0-second finish!
+                        self.direct_offset_mode = True
+                        self.part_file_path = self.output_path + ".yassin_part"
+                        if not os.path.exists(self.part_file_path):
+                            os.makedirs(os.path.dirname(os.path.abspath(self.part_file_path)), exist_ok=True)
+                            with open(self.part_file_path, "wb"):
+                                pass
                         max_useful = max(1, min(self.max_connections, self.total_size // (2 * BASE_MIN_CHUNK)))
                         slice_size = self.total_size // max_useful
                         for i in range(max_useful):
@@ -1148,11 +1230,12 @@ class DownloadTask:
                                 id=i,
                                 start_pos=s_pos,
                                 end_pos=e_pos,
-                                file_path=os.path.join(self.work_dir, f"part_{i}.chunk"),
+                                file_path=self.part_file_path,
                                 next_id=nxt,
                             )
                         self._next_chunk_id = max_useful
                     else:
+                        self.direct_offset_mode = False
                         end0 = (self.total_size - 1) if self.total_size > 0 else -1
                         self.chunks[0] = ChunkNode(
                             id=0,
@@ -1165,13 +1248,13 @@ class DownloadTask:
                     for c in self.chunks.values():
                         c.active = False
                         c.speed_bps = 0.0
-                        if os.path.exists(c.file_path):
+                        if not self.direct_offset_mode and os.path.exists(c.file_path):
                             c.downloaded = max(0, os.path.getsize(c.file_path) - c.skip_bytes)
-                            if self.total_size > 0 and c.end_pos >= c.start_pos:
-                                needed = (c.end_pos - c.start_pos) + 1
-                                if c.downloaded >= needed:
-                                    c.downloaded = needed
-                                    c.completed = True
+                        if self.total_size > 0 and c.end_pos >= c.start_pos:
+                            needed = (c.end_pos - c.start_pos) + 1
+                            if c.downloaded >= needed:
+                                c.downloaded = needed
+                                c.completed = True
             self._persist_state(do_fsync=False)
 
             with self._lock:
@@ -1222,14 +1305,34 @@ class DownloadTask:
                     return
                 self.status = "Merging"
 
-            CrashSafeMerger.merge(
-                chunks=self.chunks,
-                state_path=self.state_path,
-                final_output_path=self.output_path,
-                total_size=self.total_size,
-                persist_fn=self._persist_state,
-                progress_cb=self._on_merge_progress,
-            )
+            if self.direct_offset_mode:
+                # Zero-Merge instant commit: verify contiguous byte coverage and atomically rename!
+                ordered = sorted(self.chunks.values(), key=lambda x: x.start_pos)
+                cursor = 0
+                for ch in ordered:
+                    expected_len = (ch.end_pos - ch.start_pos) + 1
+                    if ch.start_pos != cursor or ch.downloaded < expected_len:
+                        raise RuntimeError(
+                            f"فجوة في الأجزاء عند {cursor} (الجزء {ch.id}: start={ch.start_pos}, dl={ch.downloaded}/{expected_len})"
+                        )
+                    cursor = ch.end_pos + 1
+                if self.total_size > 0 and cursor != self.total_size:
+                    raise RuntimeError(f"عدم تطابق الحجم النهائي: الفعلي={cursor}، المتوقع={self.total_size}")
+                with open(self.part_file_path, "r+b") as fp:
+                    if self.total_size > 0:
+                        fp.truncate(self.total_size)
+                    fp.flush()
+                    os.fsync(fp.fileno())
+                os.replace(self.part_file_path, self.output_path)
+            else:
+                CrashSafeMerger.merge(
+                    chunks=self.chunks,
+                    state_path=self.state_path,
+                    final_output_path=self.output_path,
+                    total_size=self.total_size,
+                    persist_fn=self._persist_state,
+                    progress_cb=self._on_merge_progress,
+                )
             shutil.rmtree(self.work_dir, ignore_errors=True)
             with self._lock:
                 self.merge_progress = 1.0
@@ -1293,7 +1396,7 @@ class DownloadTask:
             return None, False
 
         new_start = victim.end_pos - (max_free // 2)
-        min_safe = victim.start_pos + victim.downloaded + min_chunk
+        min_safe = victim.start_pos + victim.downloaded + max(min_chunk, RECV_BLOCK_SIZE)
         if new_start < min_safe:
             new_start = min_safe
         if new_start >= victim.end_pos:
@@ -1301,11 +1404,12 @@ class DownloadTask:
 
         new_id = self._next_chunk_id
         self._next_chunk_id += 1
+        new_path = self.part_file_path if self.direct_offset_mode else os.path.join(self.work_dir, f"part_{new_id}.chunk")
         new_chunk = ChunkNode(
             id=new_id,
             start_pos=new_start,
             end_pos=victim.end_pos,
-            file_path=os.path.join(self.work_dir, f"part_{new_id}.chunk"),
+            file_path=new_path,
             next_id=victim.next_id,
         )
         victim.end_pos = new_start - 1
@@ -1323,37 +1427,66 @@ class DownloadTask:
     def _worker_loop(self, chunk: ChunkNode, preopened=None) -> None:
         current: ChunkNode | None = chunk
         reuse = preopened
+        pooled_conn: tuple[tuple[str, str], http.client.HTTPConnection] | None = None
         read_buf = bytearray(RECV_BLOCK_SIZE)
         read_view = memoryview(read_buf)
 
-        while current is not None and not self._stop_event.is_set():
-            ok = self._download_single_chunk(current, read_view, preopened=reuse)
-            reuse = None
-            need_persist = False
-            with self._lock:
-                current.active = False
-                current.speed_bps = 0.0
-                if not ok or self._stop_event.is_set():
-                    return
-                current.completed = True
-                next_work, _ = self._steal_work_locked()
-                need_persist = True
-                if next_work is not None:
-                    next_work.active = True
-                    next_work.has_received_data = False
-                current = next_work
-            if need_persist:
-                self._persist_state(do_fsync=False)
+        try:
+            while current is not None and not self._stop_event.is_set():
+                ok, pooled_conn = self._download_single_chunk(
+                    current, read_view, preopened=reuse, pooled_conn=pooled_conn
+                )
+                reuse = None
+                need_persist = False
+                with self._lock:
+                    current.active = False
+                    current.speed_bps = 0.0
+                    if not ok or self._stop_event.is_set():
+                        return
+                    current.completed = True
+                    next_work, _ = self._steal_work_locked()
+                    need_persist = True
+                    if next_work is not None:
+                        next_work.active = True
+                        next_work.has_received_data = False
+                    current = next_work
+                if need_persist:
+                    self._persist_state(do_fsync=False)
+        finally:
+            if pooled_conn is not None:
+                try:
+                    pooled_conn[1].close()
+                except Exception:
+                    pass
 
-    def _download_single_chunk(self, chunk: ChunkNode, read_view: memoryview, preopened=None) -> bool:
+    def _download_single_chunk(
+        self,
+        chunk: ChunkNode,
+        read_view: memoryview,
+        preopened=None,
+        pooled_conn: tuple[tuple[str, str], http.client.HTTPConnection] | None = None,
+    ) -> tuple[bool, tuple[tuple[str, str], http.client.HTTPConnection] | None]:
         retries = 5
         strip_auth_headers = False
+        carry_conn = pooled_conn
+
         for attempt in range(retries):
             if self._stop_event.is_set():
-                return False
+                if carry_conn is not None:
+                    try:
+                        carry_conn[1].close()
+                    except Exception:
+                        pass
+                return False, None
+
             conn: http.client.HTTPConnection | None = None
+            conn_key: tuple[str, str] | None = None
             resp: http.client.HTTPResponse | None = None
+            keep_alive_out: tuple[tuple[str, str], http.client.HTTPConnection] | None = None
             retry_wait: float | None = None
+            req_bounded = False
+            req_end_sent = -1
+
             try:
                 if preopened is not None and attempt == 0:
                     conn, resp = preopened
@@ -1361,29 +1494,57 @@ class DownloadTask:
                 else:
                     with self._lock:
                         cur_final_url = self.final_url
+                        req_start = chunk.start_pos + chunk.downloaded
+                        end_pos = chunk.end_pos
+                    if self.total_size > 0 and end_pos >= 0 and req_start > end_pos:
+                        return True, carry_conn
+
                     parsed = urlparse(cur_final_url)
                     path = parsed.path or "/"
                     if parsed.query:
                         path += "?" + parsed.query
-
-                    req_start = chunk.start_pos + chunk.downloaded
-                    end_pos = chunk.end_pos
-                    if self.total_size > 0 and end_pos >= 0 and req_start > end_pos:
-                        return True
+                    conn_key = (parsed.scheme.lower(), parsed.netloc.lower())
 
                     headers = InputManager.build_request_headers(
                         self.extra_headers,
                         self.url,
                         cur_final_url,
-                        connection="close",
+                        connection="keep-alive",
                         strip_auth=strip_auth_headers,
                     )
                     if self.accepts_ranges and not self.range_fallback_triggered:
-                        headers["Range"] = f"bytes={req_start}-"
+                        if self.total_size > 0 and end_pos >= req_start:
+                            headers["Range"] = f"bytes={req_start}-{end_pos}"
+                            req_bounded = True
+                            req_end_sent = end_pos
+                        else:
+                            headers["Range"] = f"bytes={req_start}-"
 
-                    conn = InputManager.open_http_connection(parsed)
-                    conn.request("GET", path, headers=headers)
-                    resp = conn.getresponse()
+                    # Try reusing hot Keep-Alive connection (0 ms TLS handshake!)
+                    if carry_conn is not None and carry_conn[0] == conn_key:
+                        conn = carry_conn[1]
+                        carry_conn = None
+                        try:
+                            conn.request("GET", path, headers=headers)
+                            resp = conn.getresponse()
+                        except Exception:
+                            try:
+                                conn.close()
+                            except Exception:
+                                pass
+                            conn = None
+                            resp = None
+                    elif carry_conn is not None:
+                        try:
+                            carry_conn[1].close()
+                        except Exception:
+                            pass
+                        carry_conn = None
+
+                    if conn is None or resp is None:
+                        conn = InputManager.open_http_connection(parsed)
+                        conn.request("GET", path, headers=headers)
+                        resp = conn.getresponse()
 
                     if resp.status in (301, 302, 303, 307, 308):
                         loc = resp.getheader("Location")
@@ -1394,7 +1555,6 @@ class DownloadTask:
                             raise RuntimeError(f"إعادة توجيه مؤقتة للجزء {chunk.id}")
 
                     if resp.status in (401, 403, 410):
-                        # Automatically re-resolve expired signed CDN URL (e.g., Hugging Face / AWS S3)
                         refreshed = self._refresh_final_url(cur_final_url)
                         if refreshed:
                             retry_wait = 0.25
@@ -1417,11 +1577,12 @@ class DownloadTask:
                         raise RuntimeError(f"فشل تحميل الجزء {chunk.id} برمز HTTP {resp.status}")
                     if resp.status == 200 and req_start > 0:
                         self._trigger_range_fallback()
-                        return False
+                        return False, None
 
                 mode = "r+b" if os.path.exists(chunk.file_path) else "wb"
                 with open(chunk.file_path, mode, buffering=FILE_WRITE_BUFFER) as fp:
-                    fp.seek(chunk.skip_bytes + chunk.downloaded)
+                    base_offset = chunk.start_pos if self.direct_offset_mode else chunk.skip_bytes
+                    fp.seek(base_offset + chunk.downloaded)
                     win_bytes = 0
                     win_ts = time.monotonic()
                     first_bytes_checked = (chunk.downloaded > 0)
@@ -1429,14 +1590,14 @@ class DownloadTask:
 
                     while not self._stop_event.is_set():
                         if self.range_fallback_triggered and chunk.id != 0:
-                            return False
+                            return False, None
 
                         cur_end = chunk.end_pos
                         if total_size > 0 and cur_end >= 0:
                             remaining = (cur_end - (chunk.start_pos + chunk.downloaded)) + 1
                             if remaining <= 0:
                                 fp.flush()
-                                return True
+                                break
                             max_req = min(self.limiter.recommended_read_size(), remaining)
                         else:
                             max_req = self.limiter.recommended_read_size()
@@ -1447,11 +1608,11 @@ class DownloadTask:
                                 self.total_size = chunk.downloaded
                                 chunk.end_pos = max(0, self.total_size - 1)
                                 fp.flush()
-                                return True
+                                return True, None
                             rem = (chunk.end_pos - (chunk.start_pos + chunk.downloaded)) + 1
                             if rem <= 0:
                                 fp.flush()
-                                return True
+                                break
                             raise IOError(f"انقطع الاتصال مبكراً في الجزء {chunk.id}")
 
                         if not first_bytes_checked:
@@ -1463,26 +1624,39 @@ class DownloadTask:
                                 pref = self._chunk0_prefix
                                 if pref and n >= len(pref) and read_view[: len(pref)].tobytes() == pref:
                                     self._trigger_range_fallback()
-                                    return False
+                                    return False, None
 
                         self.limiter.consume(n, self._stop_event)
                         if self._stop_event.is_set():
                             fp.flush()
-                            return False
+                            return False, None
 
-                        cur_end = chunk.end_pos
-                        write_len = n
-                        if total_size > 0 and cur_end >= 0:
-                            allowed = (cur_end - (chunk.start_pos + chunk.downloaded)) + 1
-                            if allowed <= 0:
-                                fp.flush()
-                                return True
-                            if write_len > allowed:
-                                write_len = allowed
+                        # Synchronized boundary reservation under self._lock guarantees zero overlapping
+                        # writes in Direct-Offset Mode even during concurrent Work Stealing.
+                        with self._lock:
+                            cur_end = chunk.end_pos
+                            write_len = n
+                            if total_size > 0 and cur_end >= 0:
+                                allowed = (cur_end - (chunk.start_pos + chunk.downloaded)) + 1
+                                if allowed <= 0:
+                                    fp.flush()
+                                    break
+                                if write_len > allowed:
+                                    write_len = allowed
+                            chunk.downloaded += write_len
+                            chunk.has_received_data = True
+                            chunk_done = (
+                                total_size > 0
+                                and cur_end >= 0
+                                and (chunk.start_pos + chunk.downloaded) > cur_end
+                            )
 
-                        fp.write(read_view[:write_len])
-                        chunk.downloaded += write_len
-                        chunk.has_received_data = True
+                        try:
+                            fp.write(read_view[:write_len])
+                        except OSError:
+                            with self._lock:
+                                chunk.downloaded -= write_len
+                            raise
 
                         win_bytes += write_len
                         now = time.monotonic()
@@ -1493,23 +1667,42 @@ class DownloadTask:
                             win_bytes = 0
                             win_ts = now
 
-                        if total_size > 0 and chunk.end_pos >= 0:
-                            if (chunk.start_pos + chunk.downloaded) > chunk.end_pos:
-                                fp.flush()
-                                return True
+                        if chunk_done:
+                            fp.flush()
+                            break
 
-                    fp.flush()
-                    return False
+                    else:
+                        fp.flush()
+                        return False, None
+
+                # Chunk completed cleanly! Keep the hot TLS/TCP socket open if body was fully drained.
+                if (
+                    conn is not None
+                    and conn_key is not None
+                    and resp is not None
+                    and req_bounded
+                    and chunk.end_pos == req_end_sent
+                    and not getattr(resp, "will_close", True)
+                    and (resp.length == 0 or resp.isclosed())
+                ):
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
+                    resp = None
+                    keep_alive_out = (conn_key, conn)
+                    conn = None
+                return True, keep_alive_out
 
             except (OSError, http.client.HTTPException, RuntimeError) as exc:
                 if self._stop_event.is_set():
-                    return False
+                    return False, None
                 if attempt + 1 >= retries:
                     with self._lock:
                         self.error_msg = str(exc)
                         self.status = "Error"
                         self._stop_event.set()
-                    return False
+                    return False, None
                 wait_sec = retry_wait if retry_wait is not None else (0.8 * (attempt + 1))
                 self._stop_event.wait(wait_sec)
             finally:
@@ -1523,7 +1716,7 @@ class DownloadTask:
                         conn.close()
                     except Exception:
                         pass
-        return False
+        return False, None
 
     def _trigger_range_fallback(self) -> None:
         with self._lock:
@@ -1534,11 +1727,12 @@ class DownloadTask:
             for cid in list(self.chunks.keys()):
                 if cid != 0:
                     ch = self.chunks.pop(cid)
-                    try:
-                        if os.path.exists(ch.file_path):
-                            os.remove(ch.file_path)
-                    except OSError:
-                        pass
+                    if not self.direct_offset_mode:
+                        try:
+                            if os.path.exists(ch.file_path):
+                                os.remove(ch.file_path)
+                        except OSError:
+                            pass
             if 0 in self.chunks:
                 self.chunks[0].next_id = None
                 if self.total_size > 0:
@@ -2357,7 +2551,7 @@ class FramelessDownloaderApp(tk.Tk):
             row2, text=tr(self.lang, "lbl_connections"), bg=BG_PANEL, fg=TEXT_MUTED, font=("Segoe UI", 8)
         )
         self.lbl_conns.pack(side="left")
-        self.conns_var = tk.StringVar(value="8")
+        self.conns_var = tk.StringVar(value="10")
         tk.Spinbox(
             row2, from_=1, to=16, textvariable=self.conns_var, width=3,
             bg=BG_INPUT, fg=TEXT_MAIN, buttonbackground=BG_CARD, relief="flat",
